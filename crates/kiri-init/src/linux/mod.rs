@@ -339,9 +339,14 @@ fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
 fn data_dirs() -> io::Result<container::Paths> {
     sys::mkdir(c"/var/lib", 0o755);
     sys::mkdir(c"/var/lib/kiri", 0o755);
-    // noinit_itable: the disk is made with lazy inode tables; zeroing them in
-    // the background would only write gigabytes of zeros to the host.
-    let disk = mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"));
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let disk = if crate::bootargs::no_data(&cmdline) {
+        Err(io::Error::other("kiri.nodata=1"))
+    } else {
+        // noinit_itable: the disk is made with lazy inode tables; zeroing them in
+        // the background would only write gigabytes of zeros to the host.
+        mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"))
+    };
     if let Err(e) = disk {
         eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
         mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
@@ -364,6 +369,16 @@ fn data_dirs() -> io::Result<container::Paths> {
     };
     std::fs::create_dir_all(&paths.layers)?;
     std::fs::create_dir_all(&paths.containers)?;
+    for entry in crate::bootargs::erofs_layers(&cmdline) {
+        let result = entry.and_then(|l| {
+            let digest = crate::bootargs::layer_digest(&l.name);
+            layers::mount_erofs(&paths.layers, &digest, &l.device, l.offset)
+                .map_err(|e| format!("erofs layer {} from /dev/{} at offset {}: {e}", l.name, l.device, l.offset))
+        });
+        if let Err(e) = result {
+            eprintln!("kiri-init: {e}");
+        }
+    }
     // Stopped containers keep their writable layers across boots; the host
     // sends `Retain` with the ones it still knows about, and the rest go.
     let _ = std::fs::create_dir(&paths.cgroup);

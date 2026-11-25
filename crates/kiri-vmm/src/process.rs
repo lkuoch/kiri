@@ -26,6 +26,7 @@ pub struct Config {
     pub console: Option<OwnedFd>,
     pub agent_port: u32,
     pub disk: Option<PathBuf>,
+    pub ro_disks: Vec<PathBuf>,
     pub share: Option<(PathBuf, String)>,
     pub rosetta_tag: Option<String>,
     pub nat_mac: Option<String>,

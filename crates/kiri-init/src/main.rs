@@ -5,6 +5,8 @@
 //! goes away the VM powers itself off, so a crashed host never leaves an
 //! orphan VM holding memory.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod bootargs;
 #[cfg(target_os = "linux")]
 mod linux;
 

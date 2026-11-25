@@ -37,6 +37,22 @@ pub fn present(root: &Path, digest: &str) -> bool {
     dir(root, digest).is_ok_and(|d| d.is_dir()) && marker(root, digest).is_ok_and(|m| m.is_file())
 }
 
+/// Mounts an erofs image read-only as the layer `digest`, read in place
+/// from `/dev/<device>` starting at byte `offset`.
+pub fn mount_erofs(root: &Path, digest: &str, device: &str, offset: u64) -> io::Result<()> {
+    let dir = dir(root, digest)?;
+    fs::create_dir_all(&dir)?;
+    let source = CString::new(format!("/dev/{device}"))?;
+    // fsoffset=0 is left out, so a kernel without the option still mounts a whole-disk image.
+    let opts = (offset != 0).then(|| CString::new(format!("fsoffset={offset}"))).transpose()?;
+    if let Err(e) = sys::mount(&source, &sys::cstr(&dir)?, c"erofs", libc::MS_RDONLY | libc::MS_NOATIME, opts.as_deref()) {
+        let _ = fs::remove_dir(&dir);
+        return Err(e);
+    }
+    fs::File::create(marker(root, digest)?)?;
+    Ok(())
+}
+
 /// Reads exactly `begin.size` bytes of blob from `stream` and unpacks them.
 /// The stream stays in sync even if unpacking fails part-way.
 pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> io::Result<LayerStored> {
@@ -92,7 +108,9 @@ fn sync_fs(path: &Path) -> io::Result<()> {
 /// its marker, and whatever an unpack left half-done. Anything that isn't
 /// one of those names is left alone.
 pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
+    use std::os::unix::fs::MetadataExt;
     let keep: std::collections::HashSet<&str> = keep.filter_map(|d| hex(d).ok()).collect();
+    let root_dev = fs::metadata(root).map(|m| m.dev()).ok();
     let Ok(entries) = fs::read_dir(root) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -104,6 +122,10 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
         };
         let layer = h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
         if !leftover && !layer {
+            continue;
+        }
+        // A mounted layer (an erofs image) is not the store's to delete.
+        if layer && fs::metadata(root.join(h)).is_ok_and(|m| Some(m.dev()) != root_dev) {
             continue;
         }
         let whole = layer && root.join(h).is_dir() && root.join(format!("{h}.done")).is_file();

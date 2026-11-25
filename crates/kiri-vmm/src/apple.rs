@@ -36,6 +36,9 @@ pub struct Config {
     pub agent_port: u32,
     /// Raw disk image for the guest's data (layers and containers): `/dev/vda`.
     pub disk: Option<PathBuf>,
+    /// Raw disk images attached read-only after `disk`, in order: with no
+    /// `disk`, the first is `/dev/vda`.
+    pub ro_disks: Vec<PathBuf>,
     /// Share a host directory with the guest over virtiofs: (directory, tag).
     pub share: Option<(PathBuf, String)>,
     /// Share Rosetta with the guest over virtiofs under this tag, so it can
@@ -494,6 +497,7 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
             VZVirtioTraditionalMemoryBalloonDeviceConfiguration::new(),
         )]));
 
+        let mut storage = Vec::new();
         if let Some(disk) = &cfg.disk {
             let disk_url = url(disk)?;
             // Cached with fsync: Apple's "full" sync is much slower, and the
@@ -510,7 +514,26 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
                 VZVirtioBlockDeviceConfiguration::alloc(),
                 &attachment,
             );
-            conf.setStorageDevices(&NSArray::from_retained_slice(&[Retained::into_super(block)]));
+            storage.push(Retained::into_super(block));
+        }
+        for disk in &cfg.ro_disks {
+            let disk_url = url(disk)?;
+            let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
+                VZDiskImageStorageDeviceAttachment::alloc(),
+                &disk_url,
+                true,
+                VZDiskImageCachingMode::Cached,
+                VZDiskImageSynchronizationMode::None,
+            )
+            .map_err(|e| io::Error::other(format!("read-only disk {}: {}", disk.display(), describe(&e))))?;
+            let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(
+                VZVirtioBlockDeviceConfiguration::alloc(),
+                &attachment,
+            );
+            storage.push(Retained::into_super(block));
+        }
+        if !storage.is_empty() {
+            conf.setStorageDevices(&NSArray::from_retained_slice(&storage));
         }
 
         let mut shares = Vec::new();

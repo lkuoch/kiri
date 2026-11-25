@@ -128,6 +128,7 @@ impl Guest {
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: None,
+            ro_disks: Vec::new(),
             share: None,
             rosetta_tag: None,
             nat_mac: None,
@@ -159,6 +160,7 @@ impl Guest {
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { Some(data_disk(&dir)?) } else { None },
+            ro_disks: Vec::new(),
             nat_mac: if opts.data_disk { Some(mac_address()?) } else { None },
             // The Mac's filesystem, for bind mounts: /mnt/mac in the guest.
             share: opts.data_disk.then(|| (PathBuf::from("/"), "kiri-mac".to_owned())),
