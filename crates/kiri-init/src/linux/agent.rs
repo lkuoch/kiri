@@ -37,7 +37,67 @@ struct Proc {
 /// How long a hung-up terminal waits before it's polled again.
 const TTY_HUP_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
+/// Dials the host and sends Hello again, until it works.
+pub type Redial = Box<dyn FnMut() -> File>;
+
+/// The host link. With a redial, a lost link is dialed again and the
+/// containers keep running: a VM restored from a saved state lost its link.
+struct Host {
+    file: File,
+    redial: Option<Redial>,
+    dead: bool,
+}
+
+impl Host {
+    fn reconnect(&mut self) {
+        let Some(redial) = self.redial.as_mut() else { return };
+        self.file = redial();
+        self.dead = false;
+        eprintln!("kiri-init: the host link is up again");
+    }
+
+    fn lost(&mut self) {
+        if !self.dead {
+            eprintln!("kiri-init: the host link ended, so the agent dials it again");
+        }
+        self.dead = true;
+    }
+}
+
+impl Write for Host {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.dead {
+            return Ok(buf.len());
+        }
+        match self.file.write(buf) {
+            // What a lost link would carry is dropped, as the link is.
+            Err(_) if self.redial.is_some() => {
+                self.lost();
+                Ok(buf.len())
+            }
+            r => r,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Read for Host {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl AsRawFd for Host {
+    fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
+pub fn serve(conn: File, paths: &Paths, redial: Option<Redial>) -> io::Result<()> {
+    let mut conn = Host { file: conn, redial, dead: false };
     let sigfd = child_signals()?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
@@ -102,6 +162,9 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
     let mut fs_events = fsnotify::Pending::default();
 
     loop {
+        if conn.dead {
+            conn.reconnect();
+        }
         fds.clear();
         fds.push(libc::pollfd { fd: conn.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: sigfd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -324,7 +387,12 @@ pub fn serve(mut conn: File, paths: &Paths) -> io::Result<()> {
         }
 
         if fds[0].revents != 0 {
-            if !read_frame(&mut conn, &mut frame)? {
+            let got = read_frame(&mut conn, &mut frame);
+            if conn.redial.is_some() && !matches!(got, Ok(true)) {
+                conn.lost();
+                continue;
+            }
+            if !got? {
                 // The host went away: on a Linux host, the daemon died. Its
                 // containers do not outlive it (there is no live restore).
                 if host_process {
@@ -706,7 +774,7 @@ fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
 
 /// Writes as much pending input as the process will take without blocking,
 /// and tells the host how much, so it can send that much more.
-fn flush_input(procs: &mut HashMap<libc::pid_t, Proc>, fd: RawFd, conn: &mut File, out: &mut Vec<u8>) -> io::Result<()> {
+fn flush_input(procs: &mut HashMap<libc::pid_t, Proc>, fd: RawFd, conn: &mut impl Write, out: &mut Vec<u8>) -> io::Result<()> {
     let Some(p) = procs.values_mut().find(|p| p.run.stdin.as_ref().is_some_and(|f| f.as_raw_fd() == fd)) else { return Ok(()) };
     let mut consumed = 0usize;
     while !p.input.is_empty() {
@@ -770,7 +838,7 @@ fn off_by_more(a: u64, b: u64, limit: u64) -> bool {
 }
 
 /// Reads one frame into `buf`. Returns false on a clean end of stream.
-fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<bool> {
+fn read_frame(conn: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<bool> {
     buf.resize(4, 0);
     if let Err(e) = conn.read_exact(&mut buf[..4]) {
         return if e.kind() == io::ErrorKind::UnexpectedEof { Ok(false) } else { Err(e) };
@@ -876,7 +944,7 @@ fn drain_signals(fd: &OwnedFd) {
 /// Reports an exited process to the host, then tears it down. `listener`:
 /// whether its 127.0.0.11 server goes too (not when `admit` evicts it: the
 /// server under that pid may be the new process's by then).
-fn finish(conn: &mut File, dns: &mut super::dns::Dns, procs: &HashMap<libc::pid_t, Proc>, p: Proc, listener: bool) -> io::Result<()> {
+fn finish(conn: &mut impl Write, dns: &mut super::dns::Dns, procs: &HashMap<libc::pid_t, Proc>, p: Proc, listener: bool) -> io::Result<()> {
     let (code, reaped_ns) = p.exited.unwrap_or((128 + libc::SIGKILL, sys::boottime_ns()));
     let mut out = Vec::new();
     let oom_killed = container::oom_killed(&p.run);
@@ -901,7 +969,7 @@ fn finish(conn: &mut File, dns: &mut super::dns::Dns, procs: &HashMap<libc::pid_
 /// replaced silently, its exit was never reported (a `docker wait` or exec
 /// hung) and its mounts, cgroup and DNS names stayed (#324). It is
 /// finished first, with the output it still has buffered.
-fn admit(conn: &mut File, dns: &mut super::dns::Dns, procs: &mut HashMap<libc::pid_t, Proc>, new: Proc) -> io::Result<()> {
+fn admit(conn: &mut impl Write, dns: &mut super::dns::Dns, procs: &mut HashMap<libc::pid_t, Proc>, new: Proc) -> io::Result<()> {
     let pid = new.run.pid;
     if let Some(mut old) = procs.remove(&pid) {
         let mut chunk = vec![0u8; MAX_OUTPUT_CHUNK];

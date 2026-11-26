@@ -20,7 +20,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::runtime::Bool;
 use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
-use objc2_foundation::{NSArray, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_virtualization::*;
 
 #[derive(Debug)]
@@ -49,6 +49,16 @@ pub struct Config {
     pub nat_mac: Option<String>,
 }
 
+/// Who the VM is and where it starts from. A saved state restores only into
+/// a VM with the same machine identifier and the same devices.
+#[derive(Debug, Default)]
+pub struct Machine {
+    /// The identifier's data from `Vm::machine_id`. `None` makes a new one.
+    pub id: Option<Vec<u8>>,
+    /// Restore this saved state and resume it, instead of a cold boot.
+    pub restore: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 pub enum Event {
     /// The guest agent connected. The fd is a stream socket owned by the caller.
@@ -64,6 +74,8 @@ pub struct Vm {
     events: Receiver<Event>,
     closing: Arc<AtomicBool>,
     connection: Option<Arc<ConnectionOwner>>,
+    machine_id: Vec<u8>,
+    redial: Arc<AtomicBool>,
 }
 
 /// Virtualization.framework objects, kept alive for as long as the VM runs.
@@ -149,6 +161,19 @@ impl Vm {
     /// Builds, validates and starts the VM. Returns once Virtualization.framework
     /// reports the VM running; the guest connects later as an [`Event`].
     pub fn start(cfg: Config) -> io::Result<Vm> {
+        Self::start_machine(cfg, Machine::default())
+    }
+
+    /// As `start`, with a given machine identifier, or from a saved state.
+    pub fn start_machine(cfg: Config, machine: Machine) -> io::Result<Vm> {
+        let restore = match &machine.restore {
+            Some(p) => Some(url(p)?),
+            None => None,
+        };
+        let redial = Arc::new(AtomicBool::new(false));
+        let mut machine_id = Vec::new();
+        let id_out = OnQueue(&mut machine_id);
+        let redial_in = redial.clone();
         let queue = DispatchQueue::new("dev.kiri.vm", DispatchQueueAttr::SERIAL);
         let (tx, events) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -156,9 +181,10 @@ impl Vm {
         let mut built: Option<io::Result<OnQueue<Inner>>> = None;
         let slot = OnQueue(&mut built);
         let q = queue.clone();
+        let restore = OnQueue(restore);
         queue.exec_sync(move || {
-            let slot = slot;
-            *slot.0 = Some(build(cfg, &q, tx).map(OnQueue));
+            let (slot, id_out, restore) = (slot, id_out, restore);
+            *slot.0 = Some(build(cfg, &q, tx, machine.id.as_deref(), redial_in, id_out.0).map(OnQueue));
             if let Some(Ok(inner)) = slot.0.as_ref() {
                 let started_tx = started_tx.clone();
                 let done = RcBlock::new(move |err: *mut NSError| {
@@ -166,18 +192,84 @@ impl Vm {
                     let res = unsafe { err.as_ref() }.map_or(Ok(()), |e| Err(describe(e)));
                     let _ = started_tx.try_send(res);
                 });
-                // SAFETY: called on the VM's queue, as the framework requires.
-                unsafe { inner.0.vm.startWithCompletionHandler(&done) };
+                match restore.0 {
+                    Some(state) => {
+                        let vm = inner.0.vm.clone();
+                        let restored = RcBlock::new(move |err: *mut NSError| {
+                            if err.is_null() {
+                                // SAFETY: on the VM's queue, where completion handlers run.
+                                unsafe { vm.resumeWithCompletionHandler(&done) };
+                            } else {
+                                done.call((err,));
+                            }
+                        });
+                        // SAFETY: called on the VM's queue, as the framework requires.
+                        unsafe { inner.0.vm.restoreMachineStateFromURL_completionHandler(&state, &restored) };
+                    }
+                    // SAFETY: called on the VM's queue, as the framework requires.
+                    None => unsafe { inner.0.vm.startWithCompletionHandler(&done) },
+                }
             }
         });
         let inner = built.expect("build ran synchronously")?;
         let connection = Arc::new(ConnectionOwner { queue: queue.clone(), vm: RwLock::new(Some(OnQueue(inner.0.vm.clone()))) });
-        let vm = Vm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection) };
+        let vm = Vm { queue, inner: Some(inner), events, closing: Arc::new(AtomicBool::new(false)), connection: Some(connection), machine_id, redial };
         match started_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => Ok(vm),
             Ok(Err(e)) => Err(io::Error::other(format!("VM failed to start: {e}"))),
             Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "VM did not start within 30 s")),
         }
+    }
+
+    /// The machine identifier's data, to start the same machine again.
+    pub fn machine_id(&self) -> &[u8] {
+        &self.machine_id
+    }
+
+    /// Lets the guest agent dial in once more, replacing its current link.
+    pub fn accept_redial(&self) {
+        self.redial.store(true, Ordering::Release);
+    }
+
+    /// Runs one framework call that ends in a completion handler, and waits for it.
+    fn complete(&self, what: &str, timeout: Duration, call: impl FnOnce(&VZVirtualMachine, &RcBlock<dyn Fn(*mut NSError)>)) -> io::Result<()> {
+        let Some(inner) = self.inner.as_ref() else { return Err(io::Error::other("VM is gone")) };
+        let inner = OnQueue(&inner.0);
+        let call = OnQueue(call);
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        self.queue.exec_sync(move || {
+            let (inner, call) = (inner, call);
+            let done: RcBlock<dyn Fn(*mut NSError)> = RcBlock::new(move |err: *mut NSError| {
+                // SAFETY: the framework passes either null or a valid NSError.
+                let _ = tx.try_send(unsafe { err.as_ref() }.map_or(Ok(()), |e| Err(describe_full(e))));
+            });
+            (call.0)(&inner.0.vm, &done);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(io::Error::other(format!("{what}: {e}"))),
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("{what} did not finish in {} s", timeout.as_secs()))),
+        }
+    }
+
+    /// Pauses the VM.
+    pub fn pause(&self) -> io::Result<()> {
+        // SAFETY: on the VM's queue, as the framework requires.
+        self.complete("pause", Duration::from_secs(30), |vm, done| unsafe { vm.pauseWithCompletionHandler(done) })
+    }
+
+    /// Resumes a paused VM.
+    pub fn resume(&self) -> io::Result<()> {
+        // SAFETY: on the VM's queue, as the framework requires.
+        self.complete("resume", Duration::from_secs(30), |vm, done| unsafe { vm.resumeWithCompletionHandler(done) })
+    }
+
+    /// Saves the state of a paused VM to `path`. macOS encrypts the file with
+    /// a key it makes in the Secure Enclave, which fails while the screen is locked.
+    pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
+        let to = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        // SAFETY: on the VM's queue, as the framework requires.
+        self.complete("save", Duration::from_secs(300), move |vm, done| unsafe { vm.saveMachineStateToURL_completionHandler(&to, done) })
     }
 
     /// Waits up to `timeout` for the next event.
@@ -432,6 +524,10 @@ fn describe(e: &NSError) -> String {
     e.localizedDescription().to_string()
 }
 
+fn describe_full(e: &NSError) -> String {
+    format!("{} ({} {})", e.localizedDescription(), e.domain(), e.code())
+}
+
 /// Whether macOS has Rosetta for Linux installed
 /// (`softwareupdate --install-rosetta` adds it).
 #[cfg(target_arch = "aarch64")]
@@ -456,7 +552,14 @@ fn url(path: &std::path::Path) -> io::Result<Retained<NSURL>> {
 }
 
 /// Runs on the VM's queue.
-fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Result<Inner> {
+fn build(
+    cfg: Config,
+    queue: &DispatchQueue,
+    events: Sender<Event>,
+    machine_id: Option<&[u8]>,
+    redial: Arc<AtomicBool>,
+    id_out: &mut Vec<u8>,
+) -> io::Result<Inner> {
     // SAFETY: plain configuration calls on objects created here, on the queue
     // that will own the VM.
     unsafe {
@@ -468,7 +571,15 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
 
         let conf = VZVirtualMachineConfiguration::new();
         conf.setBootLoader(Some(&boot));
-        conf.setPlatform(&VZGenericPlatformConfiguration::new());
+        let platform = VZGenericPlatformConfiguration::new();
+        let id = match machine_id {
+            Some(data) => VZGenericMachineIdentifier::initWithDataRepresentation(VZGenericMachineIdentifier::alloc(), &NSData::with_bytes(data))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad machine identifier"))?,
+            None => VZGenericMachineIdentifier::new(),
+        };
+        *id_out = id.dataRepresentation().to_vec();
+        platform.setMachineIdentifier(&id);
+        conf.setPlatform(&platform);
         conf.setCPUCount(cfg.cpus);
         conf.setMemorySize(cfg.memory_mib * 1024 * 1024);
 
@@ -577,7 +688,7 @@ fn build(cfg: Config, queue: &DispatchQueue, events: Sender<Event>) -> io::Resul
         vm.setDelegate(Some(ProtocolObject::from_ref(&*vm_delegate)));
 
         let listener = VZVirtioSocketListener::new();
-        let listener_delegate = ListenerDelegate::new(events);
+        let listener_delegate = ListenerDelegate::new(events, redial);
         listener.setDelegate(Some(ProtocolObject::from_ref(&*listener_delegate)));
         let socket = vm.socketDevices().firstObject().ok_or_else(|| io::Error::other("VM has no vsock device"))?;
         let socket: Retained<VZVirtioSocketDevice> = Retained::downcast(socket)
@@ -670,8 +781,10 @@ struct ListenerIvars {
     events: Sender<Event>,
     /// The framework closes a connection's socket when the connection object
     /// is released, so the accepted connection is kept until the VM goes away.
-    /// There is only ever one: kiri-init dials once at boot.
+    /// There is only ever one: kiri-init dials once at boot, and again only
+    /// after `Vm::accept_redial`, which replaces it.
     connections: RefCell<Vec<Retained<VZVirtioSocketConnection>>>,
+    redial: Arc<AtomicBool>,
 }
 
 define_class!(
@@ -703,9 +816,10 @@ impl ListenerDelegate {
             // Once the control channel is up, anything else dialing this port
             // is a container that got hold of a vsock socket: refused, so the
             // framework closes it, rather than retained for the VM's lifetime.
-            if !connections.is_empty() {
+            if !connections.is_empty() && !self.ivars().redial.swap(false, Ordering::AcqRel) {
                 return false;
             }
+            connections.clear();
             // SAFETY: the connection owns a valid descriptor while it is alive;
             // the duplicate gives the caller its own independent reference.
             let fd = unsafe { libc::dup(conn.fileDescriptor()) };
@@ -719,8 +833,8 @@ impl ListenerDelegate {
         }
     }
 
-    fn new(events: Sender<Event>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(ListenerIvars { events, connections: RefCell::new(Vec::new()) });
+    fn new(events: Sender<Event>, redial: Arc<AtomicBool>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(ListenerIvars { events, connections: RefCell::new(Vec::new()), redial });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }

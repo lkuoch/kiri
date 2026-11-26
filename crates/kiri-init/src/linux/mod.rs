@@ -71,13 +71,30 @@ fn run(init_start_ns: u64) -> io::Result<()> {
 }
 
 fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
-    let mut conn = dial_host()?;
+    let conn = hello(dial_host()?, init_start_ns)?;
+    // With no data disk the VM may be saved and restored, which ends the
+    // link. The agent then dials again and keeps its containers.
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let redial: Option<agent::Redial> = if !transport::is_host_process() && crate::bootargs::no_data(&cmdline) {
+        Some(Box::new(move || loop {
+            if let Ok(conn) = transport::dial(HOST_PORT).map(File::from).and_then(|c| hello(c, init_start_ns)) {
+                return conn;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }))
+    } else {
+        None
+    };
+    agent::serve(conn, paths, redial)
+}
+
+fn hello(mut conn: File, init_start_ns: u64) -> io::Result<File> {
     let (mem_total_kib, mem_available_kib) = meminfo();
     let mut out = Vec::with_capacity(256);
     Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns, ready_ns: boottime_ns(), mem_total_kib, mem_available_kib })
         .encode(&mut out);
     conn.write_all(&out)?;
-    agent::serve(conn, paths)
+    Ok(conn)
 }
 
 /// Re-roots PID 1 onto a tmpfs. The kernel refuses pivot_root while the
