@@ -22,7 +22,14 @@ use super::vmlink::{Event, VmLink};
 
 /// Dynamic memory: the VM boots with a ceiling, and the balloon keeps the
 /// guest at what it uses plus this much, returning the rest to macOS.
+/// `cache_mib` in Settings → Resources raises it, for workloads that map
+/// more files than 256 MiB of page cache holds.
 const MEMORY_HEADROOM: u64 = 256 << 20;
+
+fn memory_headroom() -> u64 {
+    resources()["cache_mib"].as_u64().map_or(MEMORY_HEADROOM, |mib| (mib << 20).max(MEMORY_HEADROOM))
+}
+
 const MEMORY_FLOOR: u64 = 256 << 20;
 /// How much more the guest gets at once when it reports pressure.
 const MEMORY_GROW: u64 = 1 << 30;
@@ -59,6 +66,7 @@ pub fn max_cpus() -> usize {
 }
 
 /// What Settings → Resources saved, read at each boot: `{"cpus", "memory_mib"}`.
+/// `cache_mib` is read every second by the balloon.
 pub fn resources_path() -> Option<std::path::PathBuf> {
     super::state_dir().ok().map(|d| d.join("vm.json"))
 }
@@ -1704,7 +1712,7 @@ impl Engine {
                 if !cfg!(target_os = "macos") {
                     continue;
                 }
-                let want = (used + MEMORY_HEADROOM).clamp(MEMORY_FLOOR, ceiling);
+                let want = (used + memory_headroom()).clamp(MEMORY_FLOOR, ceiling);
                 // Shrink in steps (so the guest's caches go gradually), grow at once.
                 let next = if want < *target { want.max(target.saturating_sub(256 << 20)) } else { want };
                 if next.abs_diff(*target) >= 64 << 20 {
