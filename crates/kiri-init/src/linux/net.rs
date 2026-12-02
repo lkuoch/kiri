@@ -356,7 +356,8 @@ impl Dhcp {
         // SAFETY: sending a buffer we own to a valid sockaddr_in.
         unsafe { libc::sendto(self.sock.as_raw_fd(), p.as_ptr().cast(), p.len(), 0, (&to as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as u32) };
         self.attempt += 1;
-        self.next_send = Instant::now() + Duration::from_millis((250u64 << self.attempt.min(5)).min(4000));
+        // The first resend comes after 200 ms: a container run waits for the lease, so a lost first offer costs that much.
+        self.next_send = Instant::now() + Duration::from_millis((100u64 << self.attempt.min(5)).min(4000));
         Ok(())
     }
 

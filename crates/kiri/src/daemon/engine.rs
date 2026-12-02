@@ -804,6 +804,16 @@ impl Engine {
             Ok(images) => {
                 let mut layers: std::collections::BTreeSet<String> = images.iter().flat_map(|i| i.layers.iter().map(|l| l.digest.clone())).collect();
                 layers.extend(self.lock().containers.values().flat_map(|c| c.layers.iter().cloned()));
+                // The Mac's blobs too: an image a new build replaced under its tag leaves its blobs.
+                let mut blobs: std::collections::HashSet<String> = layers.iter().cloned().collect();
+                blobs.extend(images.iter().flat_map(|i| [Some(i.config_digest.clone()), Some(i.digest.clone()), i.index_digest.clone()]).flatten());
+                blobs.extend(self.lock().containers.values().map(|c| c.spec.image_id.clone()));
+                let blobs = blobs.into_iter().map(|d| d.trim_start_matches("sha256:").to_owned()).collect();
+                match self.store.retain_blobs(&blobs, std::time::Duration::from_secs(3600)) {
+                    Ok(0) => {}
+                    Ok(freed) => crate::diag::info!("removed unused image blobs", mib = freed >> 20),
+                    Err(e) => crate::diag::warn!("kept every image blob", error = e),
+                }
                 vm.retain_layers(&layers.into_iter().collect::<Vec<_>>())?;
             }
             Err(e) => crate::diag::warn!("kept every unpacked layer: images unreadable", error = e),

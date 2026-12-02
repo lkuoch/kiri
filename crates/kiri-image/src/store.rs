@@ -382,6 +382,25 @@ impl Store {
         self.write_index(&images)
     }
 
+    /// Deletes blobs that `keep` (bare hex) does not name and that are older than `min_age`. Returns the bytes freed.
+    pub fn retain_blobs(&self, keep: &std::collections::HashSet<String>, min_age: std::time::Duration) -> io::Result<u64> {
+        let now = std::time::SystemTime::now();
+        let mut freed = 0;
+        for entry in fs::read_dir(self.root.join("blobs/sha256"))?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = entry.metadata() else { continue };
+            let young = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_none_or(|age| age < min_age);
+            if keep.contains(&name) || young {
+                continue;
+            }
+
+            if fs::remove_file(entry.path()).is_ok() {
+                freed += meta.len();
+            }
+        }
+        Ok(freed)
+    }
+
     /// Removes the image and deletes blobs no remaining image uses.
     pub fn remove_image(&self, name: &str) -> io::Result<Option<Image>> {
         let _lock = self.lock_index()?;
@@ -529,6 +548,28 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retain_blobs_frees_only_old_unnamed_blobs() {
+        let root = std::env::temp_dir().join(format!("kiri-store-retain-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap().0
+        };
+        let named = put(b"named");
+        let unnamed = put(b"unnamed");
+        let keep: std::collections::HashSet<String> = [named.trim_start_matches("sha256:").to_owned()].into();
+
+        assert_eq!(store.retain_blobs(&keep, std::time::Duration::from_secs(3600)).unwrap(), 0);
+        assert!(store.has_blob(&unnamed, 7));
+
+        assert_eq!(store.retain_blobs(&keep, std::time::Duration::ZERO).unwrap(), 7);
+        assert!(!store.has_blob(&unnamed, 7));
+        assert!(store.has_blob(&named, 5));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn rejects_paths_instead_of_digests() {

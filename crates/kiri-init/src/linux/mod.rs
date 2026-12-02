@@ -351,6 +351,35 @@ fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
     pids.iter().all(|p| *p == me || *p == parent)
 }
 
+/// Gives free blocks back to the Mac's sparse disk file, 2 minutes after boot and then every 6 hours.
+fn trim_data_disk() {
+    #[repr(C)]
+    struct FstrimRange {
+        start: u64,
+        len: u64,
+        minlen: u64,
+    }
+    const FITRIM: libc::Ioctl = 0xC018_5879u32 as libc::Ioctl;
+    // A child process, not a thread: once pid 1 has a thread, musl's setuid in a new container reads /proc/self/task and fails.
+    // SAFETY: fork before pid 1 starts other work; the child only sleeps and calls ioctl, and never returns.
+    if unsafe { libc::fork() } != 0 {
+        return;
+    }
+
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        if let Ok(dir) = std::fs::File::open(DATA) {
+            let mut range = FstrimRange { start: 0, len: u64::MAX, minlen: 0 };
+            // SAFETY: FITRIM reads and writes the range struct; dir is an open directory on the filesystem.
+            let rc = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&dir), FITRIM, &mut range) };
+            if rc == 0 && range.len > 1 << 30 {
+                eprintln!("kiri-init: trimmed {} GiB on the data disk", range.len >> 30);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(6 * 3600 - 120));
+    }
+}
+
 /// Mounts the data disk (or a tmpfs without one), creates the layer and
 /// container directories and the cgroup that all containers live under.
 fn data_dirs() -> io::Result<container::Paths> {
@@ -364,9 +393,12 @@ fn data_dirs() -> io::Result<container::Paths> {
         // the background would only write gigabytes of zeros to the host.
         mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"))
     };
-    if let Err(e) = disk {
-        eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
-        mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
+    match disk {
+        Ok(()) => trim_data_disk(),
+        Err(e) => {
+            eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
+            mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
+        }
     }
     // The Mac's filesystem over virtiofs, for bind mounts.
     sys::mkdir(c"/mnt", 0o755);

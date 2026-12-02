@@ -8,12 +8,27 @@ use std::io::{self, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::reference::Reference;
 use crate::store::{Image, Layer, RunConfig, Store};
 
 /// Largest JSON file kept in memory while reading an archive.
 const MAX_JSON: u64 = 4 << 20;
+
+/// A writer that only feeds a hasher.
+struct HashSink<'a>(&'a mut Sha256);
+
+impl Write for HashSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Reads an archive into the store. Returns the images it named.
 pub fn load(store: &Store, archive: impl Read) -> io::Result<Vec<Image>> {
@@ -36,6 +51,21 @@ pub fn load(store: &Store, archive: impl Read) -> io::Result<Vec<Image>> {
             manifest = Some(buf);
             continue;
         }
+        // A known blob is hashed but not written again.
+        if let Some(hex) = path.strip_prefix("blobs/sha256/").filter(|h| h.len() == 64).map(str::to_owned)
+            && store.has_blob(&format!("sha256:{hex}"), entry.size())
+        {
+            let mut hasher = Sha256::new();
+            let size = io::copy(&mut entry, &mut HashSink(&mut hasher))?;
+            let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if actual != hex {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path}: digest mismatch, got sha256:{actual}")));
+            }
+
+            files.insert(path, (format!("sha256:{hex}"), size));
+            continue;
+        }
+
         // Every other file is kept, `.json` ones too: in the classic layout
         // (podman save, older docker save) the image config is a top-level
         // `<hex>.json`. Files no image names are removed after the manifest.
@@ -217,6 +247,30 @@ mod tests {
         assert_eq!(loaded[0].layers[0].digest, layer);
         assert!(loaded[0].layers[0].media_type.ends_with("gzip"));
         assert_eq!(other.find("demo:1").unwrap().unwrap().config_digest, cfg);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loads_into_a_store_that_has_the_blobs() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let config = json!({"os": "linux", "architecture": "arm64", "created": "2026-01-01T00:00:00Z", "config": {"Cmd": ["true"]}});
+        let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
+        let (layer, size) = put(b"\x1f\x8bnot really gzip");
+        let image = from_config("demo:2".into(), &cfg, &config, vec![Layer { digest: layer.clone(), size, media_type: media_type_of(&store.blob_path(&layer).unwrap()).unwrap().into() }]);
+        store.put_image(image.clone()).unwrap();
+        let mut tarball = Vec::new();
+        save(&store, &[image], &mut tarball).unwrap();
+
+        let loaded = load(&store, tarball.as_slice()).unwrap();
+        assert_eq!(loaded[0].layers[0].digest, layer);
+        assert_eq!(store.find("demo:2").unwrap().unwrap().config_digest, cfg);
+        assert!(store.has_blob(&layer, size));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
