@@ -97,7 +97,10 @@ impl AsRawFd for Host {
 }
 
 pub fn serve(conn: File, paths: &Paths, redial: Option<Redial>) -> io::Result<()> {
+    // A VM with no data disk is a phone VM: its containers start before the lease, and get its DNS when it lands.
+    let early = redial.is_some();
     let mut conn = Host { file: conn, redial, dead: false };
+    let mut no_lease_dns: Vec<String> = Vec::new();
     let sigfd = child_signals()?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
@@ -236,6 +239,9 @@ pub fn serve(conn: File, paths: &Paths, redial: Option<Redial>) -> io::Result<()
                     Ok(true) => {
                         if let Some(l) = &d.lease {
                             eprintln!("kiri-init: {} is {}/{} via {}", net::UPLINK, net::ip_str(l.ip), l.prefix, net::ip_str(l.gateway));
+                            for id in no_lease_dns.drain(..) {
+                                lease_dns(&id, &l.dns);
+                            }
                         }
                     }
                     Ok(false) => {}
@@ -434,8 +440,12 @@ pub fn serve(conn: File, paths: &Paths, redial: Option<Redial>) -> io::Result<()
                     // A container that wants the network must not start before the
                     // VM has it: right after boot the DHCP lease can be a few
                     // hundred milliseconds away.
-                    if spec.flags & (kiri_proto::run_flags::NET_NONE | kiri_proto::run_flags::NET_HOST) == 0 {
+                    let wants_net = spec.flags & (kiri_proto::run_flags::NET_NONE | kiri_proto::run_flags::NET_HOST) == 0;
+                    if wants_net && !early {
                         wait_for_lease(&mut dhcp, std::time::Duration::from_secs(3));
+                    }
+                    if wants_net && dhcp.as_ref().is_some_and(|d| d.lease.is_none()) && kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NAMESERVER).next().is_none() {
+                        no_lease_dns.push(spec.id.to_owned());
                     }
                     let join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NETNS).next().and_then(|t| running_pid(&procs, t));
                     container::spawn(
@@ -726,6 +736,22 @@ pub fn serve(conn: File, paths: &Paths, redial: Option<Redial>) -> io::Result<()
 
 /// A PSI trigger: readable (POLLPRI) when tasks stall on memory for 50 ms
 /// within any 500 ms window. None if the kernel has no PSI.
+/// Puts the lease's DNS servers in a container's resolv.conf in place of the no-lease fallback. Same file, so its bind mount sees it.
+fn lease_dns(id: &str, dns: &[[u8; 4]]) {
+    let path = std::path::Path::new("/run/kiri").join(id).join("resolv.conf");
+    let Ok(old) = std::fs::read_to_string(&path) else { return };
+    let Some(rest) = old.strip_prefix("nameserver 1.1.1.1\n") else { return };
+    if dns.is_empty() {
+        return;
+    }
+
+    let mut new: String = dns.iter().map(|d| format!("nameserver {}\n", net::ip_str(*d))).collect();
+    new.push_str(rest);
+    if let Err(e) = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).and_then(|mut f| f.write_all(new.as_bytes())) {
+        eprintln!("kiri-init: resolv.conf of {id}: {e}");
+    }
+}
+
 /// Runs the DHCP client alone until it has a lease or `max` passes.
 fn wait_for_lease(dhcp: &mut Option<Dhcp>, max: std::time::Duration) {
     let Some(d) = dhcp.as_mut() else { return };
